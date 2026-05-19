@@ -106,7 +106,7 @@ using (var cts = new CancellationTokenSource(ProtocolConstants.HandshakeTimeoutM
     Console.WriteLine("[*] Handshake accepted. You go first.");
 }
 
-// Chat loop - Initiator sends first
+// Chat loop - Initiator sends first, then waits for reply
 while (true)
 {
     Console.Write($"{initiatorNickname}> ");
@@ -115,7 +115,6 @@ while (true)
     if (input is null || input.Trim() == "/quit")
     {
         await channel.SendAsync(MessageTypes.Close, new ClosePayload { Reason = "User quit" });
-        // Wait for CLOSE_ACK (best-effort)
         using var cts = new CancellationTokenSource(ProtocolConstants.AckTimeoutMs);
         try { await channel.ReceiveLineAsync(cts.Token); } catch { /* ignore */ }
         break;
@@ -123,10 +122,10 @@ while (true)
 
     await channel.SendAsync(MessageTypes.Text, new TextPayload { Content = input });
 
-    // Wait for TEXT_ACK or CLOSE
+    // Step 1: wait for TEXT_ACK
+    string? ackLine;
     using (var cts = new CancellationTokenSource(ProtocolConstants.AckTimeoutMs))
     {
-        string? ackLine;
         try
         {
             ackLine = await channel.ReceiveLineAsync(cts.Token);
@@ -136,33 +135,80 @@ while (true)
             Console.WriteLine("[!] No response received. Connection may be lost.");
             break;
         }
+    }
 
-        if (ackLine is null)
+    if (ackLine is null)
+    {
+        Console.WriteLine("[!] Connection closed by recipient.");
+        break;
+    }
+
+    if (!FrameSerializer.TryDecode(ackLine, out var ackType, out var ackJson))
+    {
+        Console.WriteLine("[!] Malformed response. Closing.");
+        break;
+    }
+
+    if (ackType == MessageTypes.Close)
+    {
+        var closePayload = FrameSerializer.DeserializePayload<ClosePayload>(ackJson);
+        Console.WriteLine($"[*] Recipient closed the connection: {closePayload?.Reason}");
+        await channel.SendAsync(MessageTypes.CloseAck, new CloseAckPayload());
+        break;
+    }
+
+    if (ackType != MessageTypes.TextAck)
+    {
+        Console.WriteLine($"[!] Unexpected message type: {ackType}. Closing.");
+        break;
+    }
+
+    // Step 2: wait for Recipient's reply TEXT
+    string? replyLine;
+    using (var cts = new CancellationTokenSource(ProtocolConstants.AckTimeoutMs))
+    {
+        try
         {
-            Console.WriteLine("[!] Connection closed by recipient.");
-            break;
+            replyLine = await channel.ReceiveLineAsync(cts.Token);
         }
-
-        if (!FrameSerializer.TryDecode(ackLine, out var ackType, out var ackJson))
+        catch (OperationCanceledException)
         {
-            Console.WriteLine("[!] Malformed response. Closing.");
-            break;
-        }
-
-        if (ackType == MessageTypes.Close)
-        {
-            var closePayload = FrameSerializer.DeserializePayload<ClosePayload>(ackJson);
-            Console.WriteLine($"[*] Recipient closed the connection: {closePayload?.Reason}");
-            await channel.SendAsync(MessageTypes.CloseAck, new CloseAckPayload());
-            break;
-        }
-
-        if (ackType != MessageTypes.TextAck)
-        {
-            Console.WriteLine($"[!] Unexpected message type: {ackType}. Closing.");
+            Console.WriteLine("[!] No reply received. Connection may be lost.");
             break;
         }
     }
+
+    if (replyLine is null)
+    {
+        Console.WriteLine("[!] Connection closed by recipient.");
+        break;
+    }
+
+    if (!FrameSerializer.TryDecode(replyLine, out var replyType, out var replyJson))
+    {
+        Console.WriteLine("[!] Malformed reply. Closing.");
+        break;
+    }
+
+    if (replyType == MessageTypes.Close)
+    {
+        var closePayload = FrameSerializer.DeserializePayload<ClosePayload>(replyJson);
+        Console.WriteLine($"[*] Recipient closed the connection: {closePayload?.Reason}");
+        await channel.SendAsync(MessageTypes.CloseAck, new CloseAckPayload());
+        break;
+    }
+
+    if (replyType != MessageTypes.Text)
+    {
+        Console.WriteLine($"[!] Unexpected message type: {replyType}. Closing.");
+        break;
+    }
+
+    var replyPayload = FrameSerializer.DeserializePayload<TextPayload>(replyJson);
+    Console.WriteLine($"{recipientNickname}: {replyPayload?.Content}");
+
+    // Step 3: send TEXT_ACK for Recipient's reply
+    await channel.SendAsync(MessageTypes.TextAck, new TextAckPayload());
 }
 
 Console.WriteLine("[*] Session ended.");
