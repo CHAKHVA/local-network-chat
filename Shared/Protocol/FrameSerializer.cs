@@ -5,7 +5,7 @@ namespace Shared.Protocol;
 
 public static class FrameSerializer
 {
-    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+    private static readonly JsonSerializerOptions JsonOpts = new();
 
     public static byte[] Encode<T>(string messageType, T payload)
     {
